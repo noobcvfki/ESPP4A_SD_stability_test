@@ -24,9 +24,17 @@
 
 #define SD_POWER_GPIO 4
 #define SD_BUS_WIDTH 4
-#define SD_MAX_FREQ_KHZ 10000
+#define SD_MAX_FREQ_KHZ_DEFAULT 1000
 #define SD_CMD_TIMEOUT_MS 1000U
 #define SD_WRITE_TIMEOUT_MS 5000U
+
+/* Runtime SDMMC max frequency in kHz; change with 'freq <khz>' without reflashing. */
+static int g_max_freq_khz = SD_MAX_FREQ_KHZ_DEFAULT;
+
+/* Runtime GPIO drive capability (0=weak .. 3=strongest, ESP-IDF default on P4 is 3).
+ * Change with 'drv [0|1|2|3]' without reflashing. */
+static int g_drive_cap = GPIO_DRIVE_CAP_3;
+static volatile bool g_d3_fix_active = false;
 
 /* Default false because cclk_always_on=true broke post-init commands on SD01G;
  * toggle at runtime with 'cclk on|off' for comparison testing. */
@@ -42,6 +50,14 @@ extern esp_err_t __real_sd_host_slot_start_command(void *slot, sdmmc_hw_cmd_t cm
 
 esp_err_t __wrap_sd_host_slot_start_command(void *slot, sdmmc_hw_cmd_t cmd, uint32_t arg)
 {
+    /* sd_host_slot_set_bus_width() re-configures D3 (GPIO42) to drv=3/no-pullup on
+     * every transaction, so re-apply D3 pull-up and configured drive cap here. */
+    if (g_d3_fix_active && !cmd.update_clk_reg) {
+        gpio_pullup_en(GPIO_NUM_42);
+        if (g_drive_cap != GPIO_DRIVE_CAP_3) {
+            gpio_set_drive_capability(GPIO_NUM_42, (gpio_drive_cap_t)g_drive_cap);
+        }
+    }
     if (g_wrap_clear_auto_stop && cmd.cmd_index == MMC_WRITE_BLOCK_MULTIPLE && cmd.send_auto_stop) {
         cmd.send_auto_stop = 0;
         ++g_auto_stop_cleared;
@@ -77,7 +93,7 @@ static void flip_be_words(const uint32_t *src_be, uint32_t *dst_le, size_t n_wor
     }
 }
 
-static bool sd_bus_init(sdmmc_host_t *host, bool cclk_always_on, bool *host_ready)
+static bool sd_bus_init_freq(sdmmc_host_t *host, bool cclk_always_on, int max_freq_khz, bool *host_ready)
 {
     *host_ready = false;
     gpio_config_t power = { .pin_bit_mask = 1ULL << SD_POWER_GPIO, .mode = GPIO_MODE_OUTPUT };
@@ -90,7 +106,7 @@ static bool sd_bus_init(sdmmc_host_t *host, bool cclk_always_on, bool *host_read
 
     *host = (sdmmc_host_t)SDMMC_HOST_DEFAULT();
     host->slot = SDMMC_HOST_SLOT_0;
-    host->max_freq_khz = SD_MAX_FREQ_KHZ;
+    host->max_freq_khz = max_freq_khz;
 
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = SD_BUS_WIDTH;
@@ -110,6 +126,29 @@ static bool sd_bus_init(sdmmc_host_t *host, bool cclk_always_on, bool *host_read
     if (e == ESP_OK) e = sdmmc_card_init(host, &card);
     if (e != ESP_OK) goto esp_fail;
 
+    /* Re-enable internal pull-up on D3 (GPIO42) cleared during non-UHS-I init,
+     * and apply configured drive capability to CLK/CMD/D0..D3. */
+    static const gpio_num_t sd_pins[] = {
+        GPIO_NUM_43, GPIO_NUM_44, GPIO_NUM_39, GPIO_NUM_40, GPIO_NUM_41, GPIO_NUM_42
+    };
+    esp_err_t pe = gpio_pullup_en(GPIO_NUM_42);
+    if (pe != ESP_OK) {
+        printf("D3 pullup_en failed: 0x%x (%s)\n", (unsigned)pe, esp_err_to_name(pe));
+    }
+    for (size_t i = 0; i < sizeof(sd_pins) / sizeof(sd_pins[0]); ++i) {
+        esp_err_t de = gpio_set_drive_capability(sd_pins[i], (gpio_drive_cap_t)g_drive_cap);
+        if (de != ESP_OK) {
+            printf("set_drive_cap GPIO%d=%d failed: 0x%x (%s)\n",
+                   (int)sd_pins[i], g_drive_cap, (unsigned)de, esp_err_to_name(de));
+        }
+    }
+    g_d3_fix_active = true;
+    gpio_drive_cap_t rb_clk = GPIO_DRIVE_CAP_DEFAULT, rb_d3 = GPIO_DRIVE_CAP_DEFAULT;
+    gpio_get_drive_capability(GPIO_NUM_43, &rb_clk);
+    gpio_get_drive_capability(GPIO_NUM_42, &rb_d3);
+    printf("GPIO cfg: D3_pullup=on (err=0x%x), drv=%d (readback CLK=%d D3=%d)\n",
+           (unsigned)pe, g_drive_cap, (int)rb_clk, (int)rb_d3);
+
     /* Apply after sdmmc_card_init() because ACMD41 toggles cclk_always_on back to false. */
     if (cclk_always_on) {
         e = sdmmc_host_set_cclk_always_on(host->slot, true);
@@ -128,8 +167,14 @@ esp_fail:
     return false;
 }
 
+static bool sd_bus_init(sdmmc_host_t *host, bool cclk_always_on, bool *host_ready)
+{
+    return sd_bus_init_freq(host, cclk_always_on, g_max_freq_khz, host_ready);
+}
+
 static bool sd_bus_deinit(const sdmmc_host_t *host, bool host_ready)
 {
+    g_d3_fix_active = false;
     bool ok = true;
     if (host_ready) {
         esp_err_t e = (host->flags & SDMMC_HOST_FLAG_DEINIT_ARG)
@@ -827,6 +872,101 @@ static int cmd_cclk(int argc, char **argv)
     return 0;
 }
 
+static int cmd_freq(int argc, char **argv)
+{
+    if (argc == 1) {
+        printf("max_freq_khz=%d (%.2f MHz)\n", g_max_freq_khz, g_max_freq_khz / 1000.0);
+        return 0;
+    }
+    if (argc != 2) {
+        puts("Usage: freq [400..40000]");
+        return 1;
+    }
+    char *end = NULL;
+    long v = strtol(argv[1], &end, 10);
+    if (!end || *end != '\0' || v < 400 || v > 40000) {
+        puts("Invalid frequency; choose integer kHz in 400..40000 (e.g. freq 1000, freq 5000, freq 10000)");
+        return 1;
+    }
+    g_max_freq_khz = (int)v;
+    printf("max_freq_khz=%d (%.2f MHz; takes effect on next 't' or 'info')\n",
+           g_max_freq_khz, g_max_freq_khz / 1000.0);
+    return 0;
+}
+
+static int cmd_drv(int argc, char **argv)
+{
+    if (argc == 1) {
+        printf("drive_cap=%d (0=weak, 1=stronger, 2=medium, 3=strongest [IDF default])\n", g_drive_cap);
+        return 0;
+    }
+    if (argc != 2 || strlen(argv[1]) != 1 || argv[1][0] < '0' || argv[1][0] > '3') {
+        puts("Usage: drv [0|1|2|3]");
+        return 1;
+    }
+    g_drive_cap = argv[1][0] - '0';
+    printf("drive_cap=%d (takes effect on next 't' or 'info')\n", g_drive_cap);
+    return 0;
+}
+
+static int cmd_clean(int argc, char **argv)
+{
+    (void)argv;
+    if (argc != 1) {
+        puts("Usage: clean");
+        return 1;
+    }
+    static const char *const files[] = {
+        "0:/SDT01.BIN", "0:/SDT02.BIN", "0:/SDT04.BIN",
+        "0:/SDT08.BIN", "0:/SDT09.BIN", "0:/SDT16.BIN",
+    };
+    sdmmc_host_t host = {0};
+    bool host_ready = false, disk_registered = false, mounted = false;
+    BYTE drive = 0xff;
+    bool ok = false;
+    int removed = 0;
+
+    puts("clean: using safe bus 4-bit @ 1000 kHz, cclk_always_on=false");
+    if (!sd_bus_init_freq(&host, false, 1000, &host_ready)) goto done;
+    esp_err_t e = ff_diskio_get_drive(&drive);
+    if (e != ESP_OK || drive != 0) {
+        puts("Drive 0 unavailable; abort");
+        goto done;
+    }
+    ff_diskio_register_sdmmc(drive, &card);
+    disk_registered = true;
+    FRESULT r = f_mount(&fs, "0:", 1);
+    if (r != FR_OK) {
+        printf("mount error %d; never format\n", r);
+        goto done;
+    }
+    mounted = true;
+
+    ok = true;
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        r = f_unlink(files[i]);
+        if (r == FR_OK) {
+            printf("  removed: %s\n", files[i]);
+            ++removed;
+        } else if (r == FR_NO_FILE) {
+            printf("  absent : %s\n", files[i]);
+        } else {
+            printf("  error %d: %s\n", r, files[i]);
+            ok = false;
+        }
+    }
+    printf("clean done: removed %d file(s)\n", removed);
+
+done:
+    if (mounted) {
+        FRESULT ur = f_mount(NULL, "0:", 0);
+        if (ur != FR_OK) { printf("cleanup unmount error %d\n", ur); ok = false; }
+    }
+    if (disk_registered) ff_diskio_unregister(drive);
+    if (!sd_bus_deinit(&host, host_ready)) ok = false;
+    return ok ? 0 : 1;
+}
+
 static int cmd_stop(int argc, char **argv)
 {
     if (argc == 1) {
@@ -909,6 +1049,21 @@ void app_main(void)
         .help = "Toggle cclk_always_on for 'test': cclk [on|off]",
         .func = &cmd_cclk,
     };
+    const esp_console_cmd_t freq = {
+        .command = "freq",
+        .help = "SDMMC max freq in kHz: freq [400..40000] (default: 1000)",
+        .func = &cmd_freq,
+    };
+    const esp_console_cmd_t drv = {
+        .command = "drv",
+        .help = "SDMMC GPIO drive cap: drv [0|1|2|3] (default: 3, IDF default)",
+        .func = &cmd_drv,
+    };
+    const esp_console_cmd_t clean = {
+        .command = "clean",
+        .help = "Delete only test files 0:/SDT{01,02,04,08,09,16}.BIN (safe 1 MHz)",
+        .func = &cmd_clean,
+    };
     const esp_console_cmd_t stop = {
         .command = "stop",
         .help = "CMD25 stop mode: stop [manual|auto] (default: manual)",
@@ -926,14 +1081,17 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&info));
     ESP_ERROR_CHECK(esp_console_cmd_register(&cclk));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&freq));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&drv));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&clean));
     ESP_ERROR_CHECK(esp_console_cmd_register(&stop));
     ESP_ERROR_CHECK(esp_console_cmd_register(&short_test));
     ESP_ERROR_CHECK(esp_console_cmd_register(&test));
     ESP_ERROR_CHECK(esp_console_register_help_command());
-    printf("Config: stop=%s, cclk_always_on=%s, log=INFO, bus=%d-bit @ %d kHz\n",
+    printf("Config: stop=%s, cclk_always_on=%s, drv=%d, D3_pullup=on, log=INFO, bus=%d-bit @ %d kHz\n",
            g_manual_cmd12 ? "manual-CMD12" : "auto-CMD12",
-           g_cclk_always_on ? "true" : "false", SD_BUS_WIDTH, SD_MAX_FREQ_KHZ);
-    puts("Commands: t <1|2|4|8|9|16> | stop [manual|auto] | cclk [on|off] | info");
+           g_cclk_always_on ? "true" : "false", g_drive_cap, SD_BUS_WIDTH, g_max_freq_khz);
+    puts("Commands: t <1|2|4|8|9|16> | clean | freq [khz] | drv [0|1|2|3] | stop [manual|auto] | cclk [on|off] | info");
     puts("WARNING: disposable test card ONLY. FAT metadata and a new 8 MiB file will be written.");
     puts("Existing test file prevents overwrite; no formatting. Example: t 2");
 #if CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM
