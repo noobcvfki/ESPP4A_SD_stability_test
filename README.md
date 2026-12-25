@@ -1,8 +1,90 @@
 # ESP32-P4 SDMMC 稳定性测试（独立工程）
 
-**仅使用可丢弃、无任何有价值数据的测试卡。** FAT 元数据、新文件和文件数据都会被写入；断电、损坏的文件系统、卡故障、固件缺陷或控制器错误仍可能破坏整卡。代码不格式化、不覆盖现有文件，也不能保证异常卡或硬件故障不会波及其他区域。不要用生产卡，不要同时让其他设备或程序访问卡。
+> **注意：仅使用可丢弃、无任何有价值数据的测试卡。** FAT 元数据、新文件和文件数据都会被写入；断电、损坏的文件系统、卡故障、固件缺陷或控制器错误仍可能破坏整卡。代码不格式化、不覆盖现有文件，也不能保证异常卡或硬件故障不会波及其他区域。不要用生产卡，不要同时让其他设备或程序访问卡。
 
-## 硬件与运行
+## 问题背景与排查报告（供开发板 Issue 参考）
+
+### 1. 问题现象
+
+在 ESP32-P4 DevKit v1.1（`ESPP4-A` 模组）上配置 **USB MSC（TF 卡模拟 U 盘）** 时发现：
+- **小容量写入正常**；
+- **大容量 / 多块连续写入（`CMD25`）必现失败**，表现为写数据阶段 CRC 错误或超时，并导致卡进入异常状态阻塞约 `5 s`：
+  - `SD_TRANS: process_data_status: error 0x109 (status=00000080)`（`DCRC`，数据 CRC 错误）
+  - `SD_TRANS: process_data_status: error 0x107 (status=00008008)`（`HTO`/数据超时）
+  - `sdmmc_cmd: sdmmc_send_cmd_num_of_written_blocks: sdmmc_send_app_cmd returned 0x107`
+  - `sdmmc_cmd: sdmmc_write_sectors_dma: sdmmc_send_cmd returned 0x109, status 0x800d00`（`RCV` 状态异常）
+  - 单次出错耗时约 `5.17 s`（如 `WRITE error request LBA=1214..1215 count=2 elapsed=5175.098 ms code=0x109 (ESP_ERR_INVALID_CRC)`）。
+
+为排除 USB 协议栈（TinyUSB / CherryUSB）和文件系统干扰，独立构建了本工程，直接对已分配的 8 MiB 连续空间做多块原始扇区写入与逐字节读回校验。
+
+### 2. 测试环境
+
+- **开发板 / 模组**：`ESPP4-A` / `ESP32-P4 DevKit v1.1`（芯片 rev v3.2）
+- **SDK**：ESP-IDF `v6.0.3-1092-gf86abd56421-dirty`
+- **接口与引脚**：SDMMC Slot 0（4-bit），`CLK=GPIO43`、`CMD=GPIO44`、`D0–D3=GPIO39–42`、`CD=GPIO45`、`PWR=GPIO4`（低有效），内部上拉，默认 `10 MHz`
+- **测试卡**：2009-08 东芝 `SD01G`（SDSC，CSD v1，`922 MiB`，SD v2.00，Class 4，支持 DS/HS，**不支持 `CMD23`**）
+- **注**：核对原理图后确认 `ESPP4-A` 无线芯片占用 Slot 1（`GPIO14~19` + `GPIO54`），与 TF 卡 Slot 0 无引脚冲突。
+
+### 3. 对照测试、分支与日志记录
+
+| 阶段 / 分支 | Commit | 测试条件 | 日志路径 | 关键结果 |
+|---|---|---|---|---|
+| 基线（`main` 历史） | `aedd177` | 4-bit, `10 MHz`, `drv=3`, `auto-CMD12` | `log/log..20261225133435.txt` (`t 2`)<br>`log/log..20261225133602.txt` (`t 4`)<br>`log/log..20261225133711.txt` (`t 8`)<br>`log/log..20261225133914.txt` (`t 16`) | 全部失败：报 `0x109 (DCRC)` / `0x107 (TIMEOUT)`，`status 0x800d00`，单次阻塞 `~5175 ms` |
+| **`exp/1bit`** 分支 | `5c60318` | **1-bit**, `10 MHz`, `drv=3`, `auto-CMD12` | `log/log..20261225134745.txt` (`t 2`)<br>`log/log..20261225135010.txt` (`t 4`)<br>`log/log..20261225135133.txt` (`t 8`) | 仍然失败：`t 2` 写 152 次、`t 4` 写 64 次、`t 8` 写 1 次后均报 `0x107 (ESP_ERR_TIMEOUT)` |
+| **`exp/low-freq`** 分支 | `a8a36f3` | 4-bit, **`1 MHz`**, `drv=3`, `auto-CMD12` | `log/log..20261225135504.txt` (`t 2`)<br>`log/log..20261225135624.txt` (`t 4`)<br>`log/log..20261225135734.txt` (`t 8`)<br>`log/log..20261225135850.txt` (`t 16`) | 仍然失败：`t 2` 127 次、`t 4` 62 次、`t 8` 60 次、`t 16` 122 次后均报 `0x109 (ESP_ERR_INVALID_CRC)`，阻塞 `~5156 ms` |
+| `main`（验证 `manual-CMD12`） | `d3c4507` | 4-bit, `10 MHz` / `1 MHz`, `drv=3`, `manual-CMD12` | `log/log..20261225143449.txt`（该 commit 历史中） | `10 MHz` 下 `t 2`/`t 4` 通过，`t 8`/`t 16` 仍首包挂；`1 MHz` 下 `t 4`/`t 8`/`t 16` 通过 |
+| `main`（降低驱动力） | `03ec59a` | 4-bit, `2 / 5 / 10 MHz`, **`drv=0`**, `manual-CMD12`, `D3_pullup=on` | `log/log..20261225150550.txt`<br>`log/log..20261225151127.txt` | `drv=3` + 仅开 `D3` 上拉在 `2 MHz` 仍第 3 包挂；改为 **`drv=0`** 后在 `2/5/10 MHz` 下 `t 8`/`t 16` 均全量通过 |
+| **`main`（最终验证）** | `23709e4` | 4-bit, **`10 MHz`**, **`drv=0`**, **`auto-CMD12`**, `D3_pullup=on` | [`log/log..20261225151801.txt`](log/log..20261225151801.txt) | **`t 8` PASS**（写 `1.466 MiB/s` / 读 `3.072 MiB/s`），**`t 16` PASS**（写 `1.999 MiB/s` / 读 `3.689 MiB/s`），逐字节校验 0 错误 |
+
+> 历史分支的日志可通过 `git checkout exp/1bit`、`git checkout exp/low-freq` 或 `git show aedd177:log/<文件名>` 查看。
+
+#### 不同配置汇总对比（4-bit，`cclk_always_on=false`）
+
+| 配置 | 频率 | `t 2` (1 KiB) | `t 4` (2 KiB) | `t 8` (4 KiB) | `t 16` (8 KiB) |
+|---|---|---:|---:|---:|---:|
+| `drv=3` + `auto-CMD12`（ESP-IDF 默认） | 10 MHz | ❌ 固定死在 127 | ❌ 固定死在 62 | ❌ 首包挂 | ❌ 首包挂 |
+| `drv=3` + `auto-CMD12` | 1 MHz | ❌ 固定死在 127 | ❌ 固定死在 62 | ❌ 60 次后挂 | ❌ 122 次后挂 |
+| `drv=3` + `manual-CMD12` | 10 MHz | ✅ PASS | ✅ PASS | ❌ 首包挂 | ❌ 首包挂 |
+| `drv=3` + `manual-CMD12` + `D3_pullup=on` | 2 MHz | — | — | ❌ 第 3 包挂 | — |
+| `drv=3` + `manual-CMD12` | 1 MHz | — | ✅ PASS | ✅ PASS | ✅ PASS |
+| **`drv=0` + `manual-CMD12` + `D3_pullup=on`** | **2 / 5 / 10 MHz** | — | — | ✅ PASS (0.399 / 3.076 MiB/s) | ✅ PASS (0.836 / 3.685 MiB/s) |
+| **`drv=0` + `auto-CMD12` + `D3_pullup=on`** | **10 MHz** | *待补测* | *待补测* | ✅ **PASS (1.466 / 3.072 MiB/s)** | ✅ **PASS (1.999 / 3.689 MiB/s)** |
+
+### 4. 最终根因分析
+
+1. **主因：ESP-IDF 默认最强引脚驱动（`GPIO_DRIVE_CAP_3`）叠加底板 TF 卡电路余量不足**
+   - ESP-IDF 默认在 `configure_pin_iomux()` 中将 ESP32-P4 的 `CLK/CMD/D0~D3` 全部设为最强驱动 `GPIO_DRIVE_CAP_3`（`drv=3`）；
+   - 对照原理图 `ESP32-P4_DevKit_v1.1.pdf`，TF 卡外围存在以下薄弱点：
+     - `VDD33`（`Q1 SI2301` PMOS 后端）仅有一颗 `100 nF` 去耦电容（`C14`），**无大容量储能电容**；
+     - 总线上拉电阻 `R13~R18` 为 **`51 kΩ`**（偏弱，推荐 `10 kΩ`）；
+     - `SD_CLK`（`GPIO43`）**无串联阻尼电阻**，且 `CLK/CMD/D0~D3/DET` 同时分叉引出到 `JP2` 排针（增加 stub 走线电容）；
+   - 在 `drv=3` 下，过陡的边沿会造成过冲/振铃/串扰及同时翻转电流尖峰（电源/地弹），触发写数据阶段的 `DCRC (0x80)`、`HTO` 等错误。
+2. **其他排查发现**
+   - ESP-IDF 的 `sd_host_slot_set_bus_width()`（`sd_host_sdmmc.c`）在 4/8-bit 模式下**每次事务**都会重新配置 `D3 (GPIO42)`，清掉其内部上拉并把驱动强度重置回 `drv=3`；
+   - 在 `drv=3` 触发异常时，硬件 `auto-CMD12` 更易让卡停留在 `RCV (0x800d00)` 并阻塞 5 秒超时（`manual-CMD12` 能干净恢复）；但将驱动力降为 `drv=0` 消除电气根因后，原生 `auto-CMD12` 同样稳定通过且写入速度提高 2.4～3.7 倍；
+   - `cclk_always_on=true` 在 `SD01G` 上会导致初始化后的第一条命令立即失败（`0x107` / `0x108`），应保持 `false`。
+
+### 5. 解决办法与验证结果
+
+**软件规避方案（无需改硬件、无需改 ESP-IDF 源码）：**
+1. 保持原生 `auto-CMD12` 与 `cclk_always_on=false`；
+2. 初始化后将 Slot 0 的 `CLK/CMD/D0~D3`（`GPIO43/44/39~42`）驱动能力降为 **`GPIO_DRIVE_CAP_0`**，并开启 `D3 (GPIO42)` 内部上拉；
+3. 在组件 `CMakeLists.txt` 中通过链接参数 `-Wl,--wrap=sd_host_slot_set_bus_width` 拦截该函数，仅在原函数返回成功后恢复 Slot 0 的 `D3 (GPIO42)` 内部上拉和 `GPIO_DRIVE_CAP_0`（不触碰 Slot 1 WiFi/BLE）。
+
+**应用层（USB MSC）8 MiB `O_DIRECT` 写入 + SHA-256 读回校验结果（10 MHz，`auto-CMD12`，`drv=0`）：**
+- **TinyUSB（`USB_demo`）**：写 **`2.20 MiB/s`**（3.641 s）/ 读 **`2.96 MiB/s`**（2.699 s）—— ✅ **PASS**
+- **CherryUSB（`USB_demo_cherry`）**：写 **`2.19 MiB/s`**（3.653 s）/ 读 **`3.05 MiB/s`**（2.621 s）—— ✅ **PASS**
+
+### 6. 对下一版硬件的改进建议
+
+1. 在 `C14`（`TF1 VDD` ↔ `GND`）并联 `10–22 µF` 陶瓷储能电容，增强写入电流瞬态支撑；
+2. 将 `R13–R17` 总线上拉电阻由 `51 kΩ` 调整为 `10 kΩ`；
+3. 在 `SD_CLK`（`GPIO43`）靠近主控端串联 `22–33 Ω` 阻尼电阻；
+4. 若不需要复用，减少 `CLK/CMD/D0–D3` 分叉引出至 `JP2` 排针的 stub 长度。
+
+---
+
+## 复现工程：硬件与运行
 
 依据原 `USB_demo/components/USB/storage/usb_storage.c`：SD 电源 GPIO4 低有效；SDMMC slot 0，4-bit，CLK 43、CMD 44、D0–D3 39–42、CD 45，内部上拉，10 MHz。请自行核对实际板子和外部上拉。工程没有 USB MSC，也不通过 USB 共享卡；控制台使用 UART 默认配置，需要支持换行的串口终端。
 
@@ -25,42 +107,3 @@
 失败或结束均保留文件，不自动重试或删除。文件创建、分配、关闭可能写入 FAT 元数据；清理阶段的关闭也可能尝试刷出缓存，失败应视为文件系统可能损坏。确认设备停止并断电后取卡，在可信电脑上检查文件系统；确认文件确为本测试生成且不再需要时，再手动删除相应 `SDTxx.BIN`，不要误删同名用户文件。若文件系统受损，按测试卡可丢弃原则处置；不要继续测试有问题的卡。串口日志记录 LBA、错误及速度；重跑同一组前需手动处理上次文件。
 
 当前版本新增了 `clean` 命令（安全模式下仅删除 `0:/SDT{01,02,04,08,09,16}.BIN`，不格式化、不动其他文件），以及简写测试命令 `t <1|2|4|8|9|16>`、`info`、`freq [khz]`、`drv [0|1|2|3]`、`stop [manual|auto]`、`cclk [on|off]`。日志等级当前配置为 `INFO`。
-
-## 实测最终结论（ESP32-P4 DevKit v1.1 + SD01G）
-
-测试环境：ESPP4-A / ESP32-P4 DevKit v1.1（v3.2），ESP-IDF `v6.0.3-1092-gf86abd56421-dirty`，SDMMC Slot 0 4-bit，测试卡为 2009-08 东芝 `SD01G`（SDSC，CSD v1，922 MiB，SD v2.00，Class 4，支持 DS/HS，**不支持 `CMD23`**）。
-
-### 最终对照结果
-
-| 配置（4-bit，`cclk_always_on=false`） | 频率 | `t 2` (1 KiB) | `t 4` (2 KiB) | `t 8` (4 KiB) | `t 16` (8 KiB) |
-|---|---|---:|---:|---:|---:|
-| `drv=3` + `auto-CMD12`（ESP-IDF 默认） | 10 MHz | ❌ 固定死在 127 | ❌ 固定死在 62 | ❌ 首包挂 | ❌ 首包挂 |
-| `drv=3` + `auto-CMD12` | 1 MHz | ❌ 固定死在 127 | ❌ 固定死在 62 | ❌ 60 次后挂 | ❌ 122 次后挂 |
-| `drv=3` + `manual-CMD12` | 10 MHz | ✅ PASS | ✅ PASS | ❌ 首包挂 | ❌ 首包挂 |
-| `drv=3` + `manual-CMD12` + `D3_pullup=on` | 2 MHz | — | — | ❌ 第 3 包挂 | — |
-| `drv=3` + `manual-CMD12` | 1 MHz | — | ✅ PASS | ✅ PASS | ✅ PASS |
-| **`drv=0` + `manual-CMD12` + `D3_pullup=on`** | **2 / 5 / 10 MHz** | — | — | ✅ PASS (0.399 / 3.076 MiB/s) | ✅ PASS (0.836 / 3.685 MiB/s) |
-| **`drv=0` + `auto-CMD12` + `D3_pullup=on`** | **10 MHz** | *待补测* | *待补测* | ✅ **PASS (1.466 / 3.072 MiB/s)** | ✅ **PASS (1.999 / 3.689 MiB/s)** |
-
-（`auto-CMD12` + `drv=0` 实测日志见 `log/log..20261225151801.txt`，读回逐字节校验 0 错误。）
-
-### 根因总结
-
-1. **主因是驱动过强叠加底板信号/电源余量不足**：
-   - ESP-IDF 默认在 `configure_pin_iomux()` 中将 ESP32-P4 的 `CLK/CMD/D0~D3` 全设为 **最强驱动 `GPIO_DRIVE_CAP_3`（`drv=3`）**；
-   - 根据 `ESPP4-A/hardware/ESP32-P4_DevKit_v1.1.pdf`：
-     - `VDD33`（`Q1 SI2301` 后端）仅有一颗 `100 nF` 去耦电容（`C14`），无大容量储能电容；
-     - `R13~R18` 上拉电阻为 `51 kΩ`（偏弱）；
-     - `SD_CLK` 无串联阻尼电阻，且 `CLK/CMD/D0~D3` 同时分叉引出到 `JP2` 排针（增加 stub 走线电容）；
-   - `drv=3` 过陡的边沿会造成过冲/振铃/串扰及同时翻转电流尖峰（电源/地弹），触发写数据阶段 `DCRC (0x80)`、`HTO`、`EBE` 等错误。
-2. **次要发现**：
-   - ESP-IDF 的 `sd_host_slot_set_bus_width()` 在 4/8-bit 模式下每次事务都会重新配置 `D3 (GPIO42)`，清掉其内部上拉并恢复 `drv=3`；
-   - 在 `drv=3` 触发异常时，硬件 `auto-CMD12` 更易让卡停留在 `RCV (0x800d00)` 并阻塞 5 秒超时（`manual-CMD12` 能干净恢复），但一旦将驱动力降为 `drv=0` 消除电气根因后，原生 `auto-CMD12` 同样稳定通过且写入速度提高 2.4～3.7 倍；
-   - `cclk_always_on=true` 在 `SD01G` 上会导致初始化后的第一条命令立即失败（`0x107` / `0x108`），应保持 `false`；
-   - ESPP4-A 模组内部无线芯片占用 Slot 1（`GPIO14~19` + `GPIO54`），与 TF 卡 Slot 0（`GPIO39~45` + `GPIO4`）无引脚冲突。
-
-### 正式工程落地建议
-
-- 软件侧（零改硬件）：使用原生 `auto-CMD12`、`cclk_always_on=false`，并将 Slot 0 的 `CLK/CMD/D0~D3`（GPIO43/44/39~42）设置为 **`GPIO_DRIVE_CAP_0`**，同时拦截 `sd_host_slot_set_bus_width()`（仅限 `SDMMC_HOST_SLOT_0`，不影响 Slot 1 WiFi/BLE）以保持 `D3 (GPIO42)` 的 `GPIO_DRIVE_CAP_0` 与内部上拉；
-- 后续可选验证：在 `drv=0` + `auto-CMD12` + `10 MHz` 下补测 `t 2` / `t 4` 及更高频率；
-- 下一版硬件改进建议：在 `C14`（`TF1 VDD` ↔ `GND`）并联 `10~22 µF` 陶瓷电容、`R13~R17` 改为 `10 kΩ`、`SD_CLK` 串联 `22~33 Ω` 阻尼电阻。
