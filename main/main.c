@@ -130,7 +130,7 @@ static bool run_sd_test(unsigned chunk)
     if (e != ESP_OK || (e = gpio_set_level(4, 0)) != ESP_OK) { printf("power error 0x%x\n", (unsigned)e); return false; }
     vTaskDelay(pdMS_TO_TICKS(50));
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-    host.slot = SDMMC_HOST_SLOT_0; host.max_freq_khz = 10000;
+    host.slot = SDMMC_HOST_SLOT_0; host.max_freq_khz = 1000;
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 4; slot.clk = 43; slot.cmd = 44;
     slot.d0 = 39; slot.d1 = 40; slot.d2 = 41; slot.d3 = 42; slot.cd = 45;
