@@ -132,7 +132,7 @@ static bool run_sd_test(unsigned chunk)
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = SDMMC_HOST_SLOT_0; host.max_freq_khz = 10000;
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot.width = 4; slot.clk = 43; slot.cmd = 44;
+    slot.width = 1; slot.clk = 43; slot.cmd = 44;
     slot.d0 = 39; slot.d1 = 40; slot.d2 = 41; slot.d3 = 42; slot.cd = 45;
     slot.flags = SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
     bool host_ready = false, disk_registered = false, mounted = false, opened = false;
